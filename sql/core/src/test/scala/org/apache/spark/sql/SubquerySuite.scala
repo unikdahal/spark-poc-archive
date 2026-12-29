@@ -2564,6 +2564,36 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62283: filter on a chain of projected correlated scalar subqueries") {
+    withTempView("a", "b", "c") {
+      Seq((1, "x"), (2, "y"), (3, "z"), (4, null), (5, "x")).toDF("id", "k")
+        .createTempView("a")
+      Seq(("x", "p"), ("y", "q"), ("y", "a")).toDF("k", "v").createTempView("b")
+      Seq(("p", "P"), ("q", "Q"), ("q", "B")).toDF("k", "v").createTempView("c")
+
+      // `cv` is correlated on `bv`, and only the plain column `cv` is used in the filter. The
+      // filter picks up both subqueries one projection at a time while it is pushed down.
+      val chained =
+        """
+          |WITH s1 AS (SELECT id, (SELECT max(v) FROM b WHERE b.k = a.k) AS bv FROM a),
+          |     s2 AS (SELECT *, (SELECT max(v) FROM c WHERE c.k = s1.bv) AS cv FROM s1)
+          |""".stripMargin
+      Seq(true, false).foreach { avoidDoubleEval =>
+        withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> avoidDoubleEval.toString) {
+          checkAnswer(
+            sql(chained + "SELECT id, bv, cv FROM s2 WHERE cv IS NOT NULL AND length(cv) > 0"),
+            Row(1, "p", "P") :: Row(2, "q", "Q") :: Row(5, "p", "P") :: Nil)
+          checkAnswer(
+            sql(chained + "SELECT id FROM s2 WHERE cv IS NULL"),
+            Row(3) :: Row(4) :: Nil)
+          checkAnswer(
+            sql(chained + "SELECT cv, count(*) FROM s2 GROUP BY cv HAVING cv = 'P'"),
+            Row("P", 2))
+        }
+      }
+    }
+  }
+
   test("SPARK-39672: Fix removing project before filter with correlated subquery") {
     withTempView("v1", "v2") {
       Seq((1, 2, 3), (4, 5, 6)).toDF("a", "b", "c").createTempView("v1")
